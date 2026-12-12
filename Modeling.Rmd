@@ -1,0 +1,1905 @@
+---
+title: "Predictive Modeling"
+author: "Manish Tamang, Asmita Bhandari, Umair Akhtar"
+date: "2026-10-20"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    toc-title: "Contents"
+    embed-resources: true
+execute:
+  include: true
+  eval: true    
+  warning: false
+  message: false
+---
+# Part 1: Data Preparation and Target Exploration
+## 1. Load Required R Libraries
+This section loads the required R packages for data cleaning, visualization, feature engineering, and predictive modeling. These libraries support data preparation and the development of Logistic Regression, Random Forest, and XGBoost models.
+```{r}
+library(tidyverse)
+library(lubridate)
+library(janitor)
+library(dplyr)
+library(ranger)
+library(xgboost)
+library(ggplot2)
+```
+
+## 2. Load Donor Data and Define the Initial Prediction Target
+We load the donor and payment datasets, apply the payment eligibility criteria, and identify existing individual donors. An initial target is created to predict whether donors make a single gift of at least $1,000 within the following 12 months.
+```{r}
+
+# PBS Utah - Predictive Modeling
+# Create the future major-gift target
+# Load data using the same approach as our EDA
+unite_payments <- read_csv("unite_payments.txt") %>%
+  clean_names()
+
+constituents <- read_csv(
+  "constituents_w_memberships.csv",
+  col_types = cols(
+    .default = col_guess(),
+    `Address ZIP` = col_character()
+  )
+) %>%
+  clean_names()
+
+# Define prediction dates and gift threshold
+cutoff_date <- as.Date("2024-06-30")
+outcome_end <- as.Date("2025-06-30")
+major_gift_threshold <- 1000
+
+# Apply the payment eligibility rules from our EDA
+eligible_payments <- unite_payments %>%
+  mutate(credit_date = as.Date(credit_date)) %>%
+  filter(
+    pledge_gift_status == "Paid",
+    payment_amount > 0,
+    !is.na(donor_id),
+    !is.na(credit_date),
+    credit_date <= outcome_end
+  )
+
+# Select individual donors with prior giving history
+eligible_donors <- eligible_payments %>%
+  filter(credit_date <= cutoff_date) %>%
+  distinct(donor_id) %>%
+  inner_join(
+    constituents %>%
+      select(constituent_id, constituent_type) %>%
+      distinct(constituent_id, .keep_all = TRUE),
+    by = c("donor_id" = "constituent_id")
+  ) %>%
+  filter(
+    !is.na(constituent_type),
+    constituent_type != "Organization"
+  ) %>%
+  select(donor_id)
+
+# Identify donors with a future single gift >= $1,000
+future_major_gifts <- eligible_payments %>%
+  filter(
+    credit_date > cutoff_date,
+    credit_date <= outcome_end,
+    payment_amount >= major_gift_threshold
+  ) %>%
+  distinct(donor_id) %>%
+  mutate(major_gift_next_12m = 1L)
+
+# Build the target dataset
+modeling_target <- eligible_donors %>%
+  left_join(future_major_gifts, by = "donor_id") %>%
+  mutate(
+    major_gift_next_12m = replace_na(
+      major_gift_next_12m, 0L
+    )
+  )
+
+# Examine the target distribution
+target_summary <- modeling_target %>%
+  count(major_gift_next_12m, name = "Donors") %>%
+  mutate(
+    Percentage = round(
+      100 * Donors / sum(Donors), 2
+    )
+  )
+
+print(target_summary)
+
+cat("\nTotal eligible donors:",
+    nrow(modeling_target), "\n")
+
+cat("Future major-gift donors:",
+    sum(modeling_target$major_gift_next_12m), "\n")
+
+
+
+```
+
+
+## 3. Examine the Initial Target Distribution
+This section examines the distribution of the initial target variable to determine how many donors made a qualifying future major gift. This helps assess whether the target provides enough positive cases for predictive modeling.
+```{r}
+
+print(target_summary)
+
+
+```
+
+
+
+## 4. Summarize Eligible Donors and Major-Gift Cases
+We summarize the total number of eligible donors and those who made a qualifying major gift. This provides an initial assessment of the available modeling population and the frequency of positive outcomes.
+```{r}
+cat("Total eligible donors:", nrow(modeling_target), "\n")
+cat("Future major-gift donors:",
+    sum(modeling_target$major_gift_next_12m), "\n")
+
+
+
+```
+
+
+
+## 5. Investigate the Low Number of Major-Gift Cases
+Since only two donors met the initial target criteria, we investigate the payment records and donor eligibility conditions. This analysis helps determine why the number of qualifying cases is too limited for reliable modeling.
+```{r}
+# Investigate why only 2 donors qualify
+
+payment_diagnostics <- unite_payments %>%
+  mutate(
+    credit_date = as.Date(credit_date),
+    period = case_when(
+      credit_date <= cutoff_date ~ "Historical",
+      credit_date > cutoff_date &
+        credit_date <= outcome_end ~ "Future",
+      TRUE ~ "Outside / Missing"
+    )
+  ) %>%
+  group_by(period, pledge_gift_status) %>%
+  summarise(
+    Transactions = n(),
+    Unique_Donors = n_distinct(donor_id),
+    Max_Gift = max(payment_amount, na.rm = TRUE),
+    Gifts_1000_Plus = sum(
+      payment_amount >= 1000,
+      na.rm = TRUE
+    ),
+    Donors_1000_Plus = n_distinct(
+      donor_id[
+        !is.na(payment_amount) &
+        payment_amount >= 1000
+      ]
+    ),
+    .groups = "drop"
+  ) %>%
+  arrange(period, desc(Transactions))
+
+print(payment_diagnostics, n = Inf)
+
+# Check how many future $1,000+ donors
+# belong to our historical donor cohort
+
+future_1000_donors <- eligible_payments %>%
+  filter(
+    credit_date > cutoff_date,
+    credit_date <= outcome_end,
+    payment_amount >= 1000
+  ) %>%
+  distinct(donor_id)
+
+cohort_diagnostics <- tibble(
+  Metric = c(
+    "Future donors with $1,000+ gift",
+    "Future donors in historical cohort",
+    "Future donors excluded from cohort"
+  ),
+  Count = c(
+    nrow(future_1000_donors),
+    sum(future_1000_donors$donor_id %in%
+          eligible_donors$donor_id),
+    sum(!future_1000_donors$donor_id %in%
+          eligible_donors$donor_id)
+  )
+)
+
+print(cohort_diagnostics)
+```
+
+
+
+## 6. Examine Excluded Major-Gift Donors
+We examine donors excluded from the initial modeling population to understand how donor classifications and historical eligibility requirements affect the target distribution. This helps identify potential limitations in the original target definition.
+```{r}
+# Investigate excluded future major-gift donors
+
+excluded_donor_diagnostics <- future_1000_donors %>%
+  mutate(
+    In_Historical_Cohort =
+      donor_id %in% eligible_donors$donor_id,
+
+    Had_Prior_Giving =
+      donor_id %in% eligible_payments$donor_id[
+        eligible_payments$credit_date <= cutoff_date
+      ]
+  ) %>%
+  left_join(
+    constituents %>%
+      select(constituent_id, constituent_type) %>%
+      distinct(constituent_id, .keep_all = TRUE),
+    by = c("donor_id" = "constituent_id")
+  ) %>%
+  mutate(
+    Exclusion_Reason = case_when(
+      In_Historical_Cohort ~ "Included",
+      !Had_Prior_Giving ~ "No prior giving history",
+      is.na(constituent_type) ~
+        "Missing constituent type or match",
+      constituent_type == "Organization" ~
+        "Organization",
+      TRUE ~ "Other"
+    )
+  )
+
+excluded_summary <- excluded_donor_diagnostics %>%
+  count(Exclusion_Reason, name = "Donors")
+
+print(excluded_summary)
+
+# Display donor types without exposing donor IDs
+excluded_donor_diagnostics %>%
+  count(
+    In_Historical_Cohort,
+    Had_Prior_Giving,
+    constituent_type,
+    Exclusion_Reason
+  ) %>%
+  print(n = Inf)
+```
+
+
+## 7. Compare Alternative Single-Gift Thresholds
+We evaluate different single-gift thresholds to determine how the number of qualifying donors changes. This analysis helps identify whether a lower threshold could provide a more practical prediction target.
+```{r}
+# Explore future single-gift thresholds
+
+# Define thresholds to investigate
+gift_thresholds <- c(100, 250, 500, 1000, 2500, 5000)
+
+# Use the existing eligible individual donor cohort
+future_individual_payments <- eligible_payments %>%
+  filter(
+    credit_date > cutoff_date,
+    credit_date <= outcome_end,
+    donor_id %in% eligible_donors$donor_id
+  )
+
+# Count donors meeting each single-gift threshold
+threshold_summary <- tibble(
+  Gift_Threshold = gift_thresholds
+) %>%
+  mutate(
+    Qualifying_Donors = purrr::map_int(
+      Gift_Threshold,
+      function(threshold) {
+        future_individual_payments %>%
+          filter(payment_amount >= threshold) %>%
+          summarise(
+            n = n_distinct(donor_id)
+          ) %>%
+          pull(n)
+      }
+    ),
+    Total_Eligible_Donors = nrow(eligible_donors),
+    Positive_Rate = round(
+      100 * Qualifying_Donors /
+        Total_Eligible_Donors,
+      4
+    )
+  )
+
+print(threshold_summary, n = Inf)
+
+# Visualize donor counts by threshold
+ggplot(
+  threshold_summary,
+  aes(
+    x = factor(Gift_Threshold),
+    y = Qualifying_Donors
+  )
+) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = Qualifying_Donors),
+    vjust = -0.4
+  ) +
+  labs(
+    title = "PBS Utah: Future Donors by Single-Gift Threshold",
+    subtitle = "July 2024 - June 2025",
+    x = "Minimum Single Gift ($)",
+    y = "Number of Unique Donors"
+  ) +
+  theme_minimal()
+
+```
+## 8. Evaluate Annual Giving as an Alternative Target
+Instead of focusing only on individual large gifts, we examine total giving during the following 12 months. Comparing annual giving with single-gift thresholds helps identify a target that better captures donor contribution patterns.
+```{r}
+# Analyze total annual giving instead of single gifts
+
+# Calculate future 12-month giving per eligible donor
+annual_giving <- eligible_payments %>%
+  filter(
+    credit_date > cutoff_date,
+    credit_date <= outcome_end,
+    donor_id %in% eligible_donors$donor_id
+  ) %>%
+  group_by(donor_id) %>%
+  summarise(
+    Annual_Total = sum(payment_amount, na.rm = TRUE),
+    Largest_Gift = max(payment_amount, na.rm = TRUE),
+    Gift_Count = n(),
+    .groups = "drop"
+  )
+
+# Include donors with no future giving
+annual_giving_all <- eligible_donors %>%
+  left_join(annual_giving, by = "donor_id") %>%
+  mutate(
+    Annual_Total = replace_na(Annual_Total, 0),
+    Largest_Gift = replace_na(Largest_Gift, 0),
+    Gift_Count = replace_na(Gift_Count, 0L)
+  )
+
+# Compare annual giving thresholds
+annual_threshold_summary <- tibble(
+  Gift_Threshold = c(100, 250, 500, 1000, 2500, 5000)
+) %>%
+  mutate(
+    Qualifying_Donors = sapply(
+      Gift_Threshold,
+      function(x) {
+        sum(annual_giving_all$Annual_Total >= x)
+      }
+    ),
+    Positive_Rate = round(
+      100 * Qualifying_Donors /
+        nrow(annual_giving_all),
+      4
+    )
+  )
+
+print(annual_threshold_summary)
+
+# Compare single-gift and annual-giving targets
+target_comparison <- tibble(
+  Target = c(
+    "Single gift >= $1,000",
+    "Annual giving >= $1,000"
+  ),
+  Positive_Donors = c(
+    sum(annual_giving_all$Largest_Gift >= 1000),
+    sum(annual_giving_all$Annual_Total >= 1000)
+  )
+)
+
+print(target_comparison)
+```
+# Part 2: Data Validation and Feature Engineering
+## 9. Validate Payment Records and Data Quality
+This section evaluates missing values, duplicate transactions, payment identifiers, and donation amounts. These checks help assess data reliability before constructing the final modeling dataset.
+```{r}
+
+# Validate payment records before finalizing target
+
+# Review payment-related column names
+names(unite_payments)
+
+# Check duplicate full rows
+duplicate_summary <- unite_payments %>%
+  summarise(
+    Total_Rows = n(),
+    Duplicate_Full_Rows = n() - nrow(distinct(unite_payments)),
+    Missing_Donor_ID = sum(is.na(donor_id)),
+    Missing_Credit_Date = sum(is.na(credit_date)),
+    Missing_Payment_Amount = sum(is.na(payment_amount)),
+    Zero_or_Negative_Amounts = sum(
+      payment_amount <= 0, na.rm = TRUE
+    )
+  )
+
+print(duplicate_summary)
+
+# Payment amount distribution in future period
+future_payment_distribution <- future_individual_payments %>%
+  summarise(
+    Transactions = n(),
+    Median_Payment = median(payment_amount, na.rm = TRUE),
+    Mean_Payment = mean(payment_amount, na.rm = TRUE),
+    P90_Payment = quantile(payment_amount, 0.90, na.rm = TRUE),
+    P99_Payment = quantile(payment_amount, 0.99, na.rm = TRUE),
+    Maximum_Payment = max(payment_amount, na.rm = TRUE)
+  )
+
+print(future_payment_distribution)
+
+# Check whether a payment identifier exists
+payment_id_columns <- names(unite_payments)[
+  grepl("payment.*id|transaction.*id|gift.*id",
+        names(unite_payments))
+]
+
+print(payment_id_columns)
+
+```
+## 10. Verify Payment ID Uniqueness
+We examine repeated payment identifiers and check whether they are associated with different donors or contribution amounts. This helps identify potential transaction inconsistencies that could affect donation calculations.
+```{r}
+# Check whether payment_id uniquely identifies payments
+
+payment_id_validation <- unite_payments %>%
+  summarise(
+    Total_Rows = n(),
+    Missing_Payment_ID = sum(
+      is.na(payment_id) | payment_id == ""
+    ),
+    Unique_Payment_IDs = n_distinct(
+      payment_id,
+      na.rm = TRUE
+    ),
+    Repeated_Payment_IDs = n() -
+      n_distinct(payment_id, na.rm = TRUE)
+  )
+
+print(payment_id_validation)
+
+# Inspect the frequency of repeated IDs
+payment_id_frequency <- unite_payments %>%
+  filter(!is.na(payment_id), payment_id != "") %>%
+  count(payment_id, name = "Occurrences") %>%
+  filter(Occurrences > 1)
+
+duplicate_id_summary <- payment_id_frequency %>%
+  summarise(
+    IDs_Repeated = n(),
+    Maximum_Occurrences = if (n() > 0) {
+      max(Occurrences)
+    } else {
+      0L
+    }
+  )
+
+print(duplicate_id_summary)
+
+# Check repeated payment IDs across donor records
+repeated_id_detail <- unite_payments %>%
+  semi_join(
+    payment_id_frequency,
+    by = "payment_id"
+  ) %>%
+  group_by(payment_id) %>%
+  summarise(
+    Rows = n(),
+    Distinct_Donors = n_distinct(donor_id),
+    Distinct_Amounts = n_distinct(payment_amount),
+    .groups = "drop"
+  ) %>%
+  summarise(
+    Repeated_IDs = n(),
+    IDs_With_Multiple_Donors =
+      sum(Distinct_Donors > 1),
+    IDs_With_Multiple_Amounts =
+      sum(Distinct_Amounts > 1)
+  )
+
+print(repeated_id_detail)
+```
+## 11. Finalize the $250 Annual Giving Target
+Based on the target exploration, we define high-value annual giving as contributions totaling at least $250 during the next 12 months. A binary target variable is created to distinguish qualifying donors from those below this threshold.
+```{r}
+# Finalize target: Annual giving >= $250
+
+annual_gift_threshold <- 250
+
+# Create final modeling target
+modeling_target <- annual_giving_all %>%
+  mutate(
+    high_value_next_12m = if_else(
+      Annual_Total >= annual_gift_threshold,
+      1L,
+      0L
+    )
+  ) %>%
+  select(
+    donor_id,
+    high_value_next_12m
+  )
+
+# Check final target distribution
+final_target_summary <- modeling_target %>%
+  count(
+    high_value_next_12m,
+    name = "Donors"
+  ) %>%
+  mutate(
+    Percentage = round(
+      100 * Donors / sum(Donors),
+      3
+    )
+  )
+
+print(final_target_summary)
+
+cat(
+  "\nTotal donors:",
+  nrow(modeling_target),
+  "\n"
+)
+
+cat(
+  "Future $250+ annual donors:",
+  sum(modeling_target$high_value_next_12m),
+  "\n"
+)
+```
+## 12. Engineer Historical Donation Features
+We create historical donation features, including recency, frequency, total giving, average gift amount, largest gift, and donor tenure. These variables summarize past donor behavior and provide potential predictors of future giving.
+```{r}
+# Create historical giving features
+
+historical_features <- eligible_payments %>%
+  filter(credit_date <= cutoff_date) %>%
+  group_by(donor_id) %>%
+  summarise(
+    recency_days = as.integer(
+      cutoff_date - max(credit_date)
+    ),
+
+    gift_frequency = n(),
+
+    total_historical_giving = sum(
+      payment_amount, na.rm = TRUE
+    ),
+
+    average_gift = mean(
+      payment_amount, na.rm = TRUE
+    ),
+
+    largest_gift = max(
+      payment_amount, na.rm = TRUE
+    ),
+
+    donor_tenure_days = as.integer(
+      cutoff_date - min(credit_date)
+    ),
+
+    giving_last_12m = sum(
+      payment_amount[
+        credit_date > cutoff_date %m-% years(1)
+      ],
+      na.rm = TRUE
+    ),
+
+    gift_count_last_12m = sum(
+      credit_date > cutoff_date %m-% years(1)
+    ),
+
+    .groups = "drop"
+  )
+
+# Join historical features with our target
+modeling_data <- modeling_target %>%
+  left_join(
+    historical_features,
+    by = "donor_id"
+  )
+
+# Verify the modeling dataset
+cat("Total modeling rows:", nrow(modeling_data), "\n")
+cat("Total columns:", ncol(modeling_data), "\n")
+
+# Check missing values
+modeling_data %>%
+  summarise(
+    across(
+      everything(),
+      ~ sum(is.na(.))
+    )
+  ) %>%
+  print(width = Inf)
+
+# Preview the first few rows
+head(modeling_data)
+
+```
+
+## 13. Compare Historical Giving Characteristics
+We compare historical donation characteristics between donors who reached the future $250 threshold and those who did not. This helps identify differences in giving patterns that may be useful for predictive modeling.
+```{r}
+# Summarize historical giving features by future outcome
+
+feature_summary <- modeling_data %>%
+  group_by(high_value_next_12m) %>%
+  summarise(
+    Donors = n(),
+
+    Median_Recency = median(recency_days),
+
+    Median_Frequency = median(gift_frequency),
+
+    Median_Total_Giving = median(
+      total_historical_giving
+    ),
+
+    Median_Average_Gift = median(
+      average_gift
+    ),
+
+    Median_Largest_Gift = median(
+      largest_gift
+    ),
+
+    Median_Tenure = median(donor_tenure_days),
+
+    Median_Giving_12m = median(
+      giving_last_12m
+    ),
+
+    Median_Gift_Count_12m = median(
+      gift_count_last_12m
+    ),
+
+    .groups = "drop"
+  )
+
+print(feature_summary, width = Inf)
+
+```
+## 14. Create Historical Giving Trend Features
+Additional features are created to capture changes in donation amounts and frequency over time. These variables help determine whether increasing or decreasing donor activity may be associated with future contributions.
+```{r}
+# Create historical giving trend features
+
+giving_trends <- eligible_payments %>%
+  filter(
+    credit_date <= cutoff_date,
+    credit_date > cutoff_date %m-% years(2)
+  ) %>%
+  mutate(
+    Giving_Period = if_else(
+      credit_date > cutoff_date %m-% years(1),
+      "Recent_12m",
+      "Previous_12m"
+    )
+  ) %>%
+  group_by(donor_id, Giving_Period) %>%
+  summarise(
+    Total_Giving = sum(payment_amount, na.rm = TRUE),
+    Gift_Count = n(),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = Giving_Period,
+    values_from = c(Total_Giving, Gift_Count),
+    values_fill = 0
+  )
+
+# Combine trend features with modeling data
+modeling_data <- modeling_data %>%
+  left_join(giving_trends, by = "donor_id") %>%
+  mutate(
+    across(
+      c(
+        Total_Giving_Recent_12m,
+        Total_Giving_Previous_12m,
+        Gift_Count_Recent_12m,
+        Gift_Count_Previous_12m
+      ),
+      ~ replace_na(.x, 0)
+    ),
+
+    giving_change = Total_Giving_Recent_12m -
+      Total_Giving_Previous_12m,
+
+    gift_count_change = Gift_Count_Recent_12m -
+      Gift_Count_Previous_12m
+  )
+
+# Check dimensions and missing values
+cat("Modeling rows:", nrow(modeling_data), "\n")
+cat("Modeling columns:", ncol(modeling_data), "\n")
+
+modeling_data %>%
+  summarise(
+    across(
+      everything(),
+      ~ sum(is.na(.x))
+    )
+  ) %>%
+  print(width = Inf)
+
+# Compare giving trends by future outcome
+modeling_data %>%
+  group_by(high_value_next_12m) %>%
+  summarise(
+    Donors = n(),
+    Median_Giving_Change = median(giving_change),
+    Median_Gift_Count_Change = median(gift_count_change),
+    .groups = "drop"
+  ) %>%
+  print()
+```
+## 15. Analyze Donation Trends and Future Giving
+We examine the relationship between historical giving trends and future high-value giving. This analysis helps determine whether different patterns of donor activity are associated with different future giving rates.
+```{r}
+# Analyze giving trend categories
+
+trend_analysis <- modeling_data %>%
+  mutate(
+    giving_trend_category = case_when(
+      giving_change > 0 ~ "Increasing",
+      giving_change < 0 ~ "Decreasing",
+      TRUE ~ "Unchanged"
+    )
+  ) %>%
+  group_by(giving_trend_category) %>%
+  summarise(
+    Donors = n(),
+    Future_High_Value_Donors = sum(
+      high_value_next_12m
+    ),
+    Positive_Rate = round(
+      100 * mean(high_value_next_12m),
+      2
+    ),
+    Median_Giving_Change = median(giving_change),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Positive_Rate))
+
+print(trend_analysis)
+
+# Visualize the future high-value giving rate
+ggplot(
+  trend_analysis,
+  aes(
+    x = giving_trend_category,
+    y = Positive_Rate
+  )
+) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = paste0(Positive_Rate, "%")),
+    vjust = -0.4
+  ) +
+  labs(
+    title = "Future $250+ Giving by Historical Giving Trend",
+    subtitle = "PBS Utah donor modeling",
+    x = "Historical Giving Trend",
+    y = "Future High-Value Giving Rate (%)"
+  ) +
+  theme_minimal()
+
+```
+
+## 16. Examine Previous and Future Giving Status
+We compare donors' previous annual giving status with their future giving outcomes. This allows us to identify donors who newly reach the $250 threshold, remain below it, or transition out of the higher-value category.
+```{r}
+# Create historical high-value donor status
+
+modeling_data <- modeling_data %>%
+  mutate(
+    previous_high_value_12m = if_else(
+      giving_last_12m >= 250,
+      1L,
+      0L
+    )
+  )
+
+# Compare previous and future high-value status
+previous_giving_summary <- modeling_data %>%
+  group_by(previous_high_value_12m) %>%
+  summarise(
+    Donors = n(),
+    Future_High_Value_Donors = sum(
+      high_value_next_12m
+    ),
+    Future_High_Value_Rate = round(
+      100 * mean(high_value_next_12m),
+      2
+    ),
+    .groups = "drop"
+  )
+
+print(previous_giving_summary)
+
+# Identify new versus continuing higher-value donors
+donor_transition_summary <- modeling_data %>%
+  count(
+    previous_high_value_12m,
+    high_value_next_12m,
+    name = "Donors"
+  ) %>%
+  mutate(
+    Transition = case_when(
+      previous_high_value_12m == 0 &
+        high_value_next_12m == 0 ~ "Remained below $250",
+
+      previous_high_value_12m == 0 &
+        high_value_next_12m == 1 ~ "Newly reached $250",
+
+      previous_high_value_12m == 1 &
+        high_value_next_12m == 0 ~ "Dropped below $250",
+
+      TRUE ~ "Maintained $250+"
+    )
+  ) %>%
+  select(Transition, Donors)
+
+print(donor_transition_summary)
+```
+## 17. Create the Donor-Upgrade Modeling Dataset
+We restrict the modeling population to donors who contributed less than $250 during the previous 12 months. This focuses the analysis on identifying potential donor upgrades rather than predicting continued higher-value giving.
+```{r}
+# Create a donor-upgrade modeling dataset
+
+# Select donors who gave less than $250
+# during the previous 12 months
+
+upgrade_modeling_data <- modeling_data %>%
+  filter(previous_high_value_12m == 0)
+
+# Verify the donor-upgrade target
+upgrade_target_summary <- upgrade_modeling_data %>%
+  count(
+    high_value_next_12m,
+    name = "Donors"
+  ) %>%
+  mutate(
+    Percentage = round(
+      100 * Donors / sum(Donors),
+      3
+    )
+  )
+
+print(upgrade_target_summary)
+
+# Check dataset dimensions
+cat(
+  "Upgrade modeling rows:",
+  nrow(upgrade_modeling_data),
+  "\n"
+)
+
+cat(
+  "Upgrade modeling columns:",
+  ncol(upgrade_modeling_data),
+  "\n"
+)
+
+# Check missing values
+upgrade_modeling_data %>%
+  summarise(
+    across(
+      everything(),
+      ~ sum(is.na(.x))
+    )
+  ) %>%
+  print(width = Inf)
+
+# Preview the dataset
+head(upgrade_modeling_data)
+
+```
+## 18. Prepare Baseline Predictors and Check Correlations
+We select historical donation features for modeling and verify donor-level uniqueness and missing values. Correlation analysis identifies strongly related predictors that may contain overlapping information.
+```{r}
+# Prepare donation-history baseline features
+
+baseline_modeling_data <- upgrade_modeling_data %>%
+  select(
+    donor_id,
+    high_value_next_12m,
+    recency_days,
+    gift_frequency,
+    total_historical_giving,
+    average_gift,
+    largest_gift,
+    donor_tenure_days,
+    giving_last_12m,
+    gift_count_last_12m,
+    giving_change,
+    gift_count_change
+  )
+
+# Check donor-level uniqueness
+baseline_checks <- baseline_modeling_data %>%
+  summarise(
+    Total_Rows = n(),
+    Unique_Donors = n_distinct(donor_id),
+    Positive_Cases = sum(high_value_next_12m),
+    Missing_Values = sum(is.na(as.matrix(
+      select(., -donor_id)
+    )))
+  )
+
+print(baseline_checks)
+
+# Examine correlations among numeric predictors
+predictor_correlations <- baseline_modeling_data %>%
+  select(-donor_id, -high_value_next_12m) %>%
+  cor(use = "pairwise.complete.obs")
+
+# Show highly correlated feature pairs
+high_correlations <- as.data.frame(
+  as.table(predictor_correlations)
+) %>%
+  rename(
+    Feature_1 = Var1,
+    Feature_2 = Var2,
+    Correlation = Freq
+  ) %>%
+  filter(
+    as.character(Feature_1) < as.character(Feature_2),
+    abs(Correlation) >= 0.85
+  ) %>%
+  arrange(desc(abs(Correlation)))
+
+print(high_correlations)
+```
+## 19. Examine Class Imbalance
+We examine the proportion of donors who reach the $250 annual giving threshold compared with those who do not. Since qualifying donors represent a smaller group, overall accuracy alone may not adequately measure model performance.
+```{r}
+# Examine target class imbalance
+
+class_balance <- baseline_modeling_data %>%
+  count(
+    high_value_next_12m,
+    name = "Donors"
+  ) %>%
+  mutate(
+    Class = if_else(
+      high_value_next_12m == 1,
+      "Reached $250+",
+      "Below $250"
+    ),
+    Percentage = round(
+      100 * Donors / sum(Donors),
+      3
+    )
+  )
+
+print(class_balance)
+
+# Visualize distribution
+ggplot(
+  class_balance,
+  aes(x = Class, y = Donors)
+) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = paste0(
+      format(Donors, big.mark = ","),
+      " (", Percentage, "%)"
+    )),
+    vjust = -0.4
+  ) +
+  labs(
+    title = "PBS Utah: Donor-Upgrade Target Distribution",
+    subtitle = "Future annual giving >= $250",
+    x = "Future Giving Outcome",
+    y = "Number of Donors"
+  ) +
+  theme_minimal() +
+  expand_limits(y = max(class_balance$Donors) * 1.1)
+
+# Establish naive accuracy baseline
+majority_class_accuracy <- max(
+  class_balance$Donors
+) / sum(class_balance$Donors)
+
+cat(
+  "Majority-class baseline accuracy:",
+  round(100 * majority_class_accuracy, 2),
+  "%\n"
+)
+
+```
+# Part 3: Model Development
+## 20. Verify Historical Data Coverage
+	We review historical payment availability across different prediction dates to confirm sufficient data for model training and evaluation. This supports the use of historical snapshots and future giving periods.
+```{r}
+# Check historical data coverage for model development
+
+snapshot_dates <- as.Date(c(
+  "2022-06-30",
+  "2023-06-30",
+  "2024-06-30"
+))
+
+historical_coverage <- purrr::map_dfr(
+  snapshot_dates,
+  function(snapshot_date) {
+
+    future_end <- snapshot_date %m+% years(1)
+
+    past_payments <- eligible_payments %>%
+      filter(credit_date <= snapshot_date)
+
+    future_payments <- eligible_payments %>%
+      filter(
+        credit_date > snapshot_date,
+        credit_date <= future_end
+      )
+
+    tibble(
+      Snapshot_Date = snapshot_date,
+      Future_End = future_end,
+      Historical_Transactions = nrow(past_payments),
+      Historical_Donors = n_distinct(
+        past_payments$donor_id
+      ),
+      Future_Transactions = nrow(future_payments),
+      Future_Donors = n_distinct(
+        future_payments$donor_id
+      )
+    )
+  }
+)
+
+print(historical_coverage, width = Inf)
+
+```
+## 21. Create Training, Validation, and Testing Datasets
+We construct donor-level historical snapshots using information available before each prediction date. The data is separated chronologically into training, validation, and testing periods to evaluate how well models predict future donor upgrades.
+```{r}
+# Build historical donor-upgrade modeling snapshots
+
+build_snapshot <- function(snapshot_date) {
+
+  future_end <- snapshot_date %m+% years(1)
+  previous_year <- snapshot_date %m-% years(1)
+
+  # Historical individual donor cohort
+  historical_donors <- eligible_payments %>%
+    filter(credit_date <= snapshot_date) %>%
+    distinct(donor_id) %>%
+    inner_join(
+      constituents %>%
+        select(constituent_id, constituent_type) %>%
+        distinct(constituent_id, .keep_all = TRUE),
+      by = c("donor_id" = "constituent_id")
+    ) %>%
+    filter(
+      !is.na(constituent_type),
+      constituent_type != "Organization"
+    ) %>%
+    select(donor_id)
+
+  # Historical giving features
+  historical_features <- eligible_payments %>%
+    filter(
+      credit_date <= snapshot_date,
+      donor_id %in% historical_donors$donor_id
+    ) %>%
+    group_by(donor_id) %>%
+    summarise(
+      recency_days = as.integer(
+        snapshot_date - max(credit_date)
+      ),
+      gift_frequency = n(),
+      total_historical_giving = sum(payment_amount),
+      average_gift = mean(payment_amount),
+      largest_gift = max(payment_amount),
+      donor_tenure_days = as.integer(
+        snapshot_date - min(credit_date)
+      ),
+      giving_last_12m = sum(
+        payment_amount[credit_date > previous_year]
+      ),
+      gift_count_last_12m = sum(
+        credit_date > previous_year
+      ),
+      .groups = "drop"
+    )
+
+  # Future giving target
+  future_giving <- eligible_payments %>%
+    filter(
+      credit_date > snapshot_date,
+      credit_date <= future_end,
+      donor_id %in% historical_donors$donor_id
+    ) %>%
+    group_by(donor_id) %>%
+    summarise(
+      future_annual_giving = sum(payment_amount),
+      .groups = "drop"
+    )
+
+  # Create one row per donor and define upgrade target
+  snapshot <- historical_features %>%
+    left_join(future_giving, by = "donor_id") %>%
+    mutate(
+      future_annual_giving =
+        replace_na(future_annual_giving, 0),
+
+      previous_high_value_12m = if_else(
+        giving_last_12m >= 250, 1L, 0L
+      ),
+
+      high_value_next_12m = if_else(
+        future_annual_giving >= 250, 1L, 0L
+      ),
+
+      snapshot_date = snapshot_date
+    ) %>%
+    filter(previous_high_value_12m == 0) %>%
+    select(
+      donor_id,
+      snapshot_date,
+      high_value_next_12m,
+      recency_days,
+      gift_frequency,
+      total_historical_giving,
+      average_gift,
+      largest_gift,
+      donor_tenure_days,
+      giving_last_12m,
+      gift_count_last_12m
+    )
+
+  return(snapshot)
+}
+
+# Create training, validation, and testing snapshots
+train_data <- build_snapshot(as.Date("2022-06-30"))
+validation_data <- build_snapshot(as.Date("2023-06-30"))
+test_data <- build_snapshot(as.Date("2024-06-30"))
+
+# Compare snapshot sizes and target distributions
+snapshot_summary <- bind_rows(
+  Train = train_data,
+  Validation = validation_data,
+  Test = test_data,
+  .id = "Dataset"
+) %>%
+  group_by(Dataset) %>%
+  summarise(
+    Donors = n(),
+    Positive_Cases = sum(high_value_next_12m),
+    Positive_Rate = round(
+      100 * mean(high_value_next_12m), 3
+    ),
+    .groups = "drop"
+  )
+
+print(snapshot_summary)
+
+```
+## 22. Train the Logistic Regression Model
+Logistic Regression is trained using historical donation features to estimate the probability that a donor will reach $250 in annual giving. Predicted probabilities are generated for the validation dataset to evaluate model performance.
+```{r}
+# Train first Logistic Regression model
+
+# Select baseline predictors
+model_features <- c(
+  "recency_days",
+  "gift_frequency",
+  "total_historical_giving",
+  "average_gift",
+  "largest_gift",
+  "donor_tenure_days",
+  "giving_last_12m",
+  "gift_count_last_12m"
+)
+
+# Build modeling formula
+model_formula <- as.formula(
+  paste(
+    "high_value_next_12m ~",
+    paste(model_features, collapse = " + ")
+  )
+)
+
+# Train logistic regression using training data
+logistic_model <- glm(
+  model_formula,
+  data = train_data,
+  family = binomial(link = "logit")
+)
+
+# View model summary
+summary(logistic_model)
+
+# Predict probabilities on validation data
+validation_predictions <- validation_data %>%
+  mutate(
+    predicted_probability = predict(
+      logistic_model,
+      newdata = validation_data,
+      type = "response"
+    )
+  )
+
+# Check prediction distribution
+validation_predictions %>%
+  summarise(
+    Minimum_Probability = min(predicted_probability),
+    Median_Probability = median(predicted_probability),
+    Maximum_Probability = max(predicted_probability),
+    Mean_Probability = mean(predicted_probability)
+  ) %>%
+  print()
+
+```
+
+## 23. Evaluate Logistic Regression Performance
+We evaluate Logistic Regression using Precision@500, Recall@500, Lift@500, ROC-AUC, and PR-AUC. These metrics measure how effectively the model identifies qualifying donors, particularly among the highest-ranked prospects.
+```{r}
+# Evaluate Logistic Regression
+# Rank donors by predicted probability
+ranked_validation <- validation_predictions %>%
+  arrange(desc(predicted_probability))
+
+# Select top 500 donors
+top_500 <- ranked_validation %>%
+  slice_head(n = 500)
+
+# Calculate business-focused metrics
+precision_500 <- mean(top_500$high_value_next_12m)
+
+recall_500 <- sum(top_500$high_value_next_12m) /
+  sum(ranked_validation$high_value_next_12m)
+
+baseline_rate <- mean(
+  ranked_validation$high_value_next_12m
+)
+
+lift_500 <- precision_500 / baseline_rate
+
+# Calculate ROC-AUC and PR-AUC
+if (!requireNamespace("pROC", quietly = TRUE)) {
+  install.packages("pROC")
+}
+
+if (!requireNamespace("PRROC", quietly = TRUE)) {
+  install.packages("PRROC")
+}
+
+roc_auc <- as.numeric(pROC::auc(
+  ranked_validation$high_value_next_12m,
+  ranked_validation$predicted_probability,
+  direction = "<"
+))
+
+pr_auc <- PRROC::pr.curve(
+  scores.class0 = ranked_validation$predicted_probability[
+    ranked_validation$high_value_next_12m == 1
+  ],
+  scores.class1 = ranked_validation$predicted_probability[
+    ranked_validation$high_value_next_12m == 0
+  ],
+  curve = FALSE
+)$auc.integral
+
+# Display performance
+logistic_results <- tibble(
+  Model = "Logistic Regression",
+  Precision_500 = round(precision_500, 4),
+  Recall_500 = round(recall_500, 4),
+  Lift_500 = round(lift_500, 2),
+  ROC_AUC = round(roc_auc, 4),
+  PR_AUC = round(pr_auc, 4)
+)
+
+print(logistic_results)
+```
+
+## 24. Train and Compare Four Predictive Approaches
+We compare historical giving, Logistic Regression, Random Forest, and XGBoost using the same validation data. Precision@500, Recall@500, and Lift@500 are used to identify the approach that provides the strongest donor prioritization performance.
+```{r}
+
+# Complete model comparison
+
+set.seed(123)
+
+# Define predictors
+model_features <- c(
+  "recency_days",
+  "gift_frequency",
+  "total_historical_giving",
+  "average_gift",
+  "largest_gift",
+  "donor_tenure_days",
+  "giving_last_12m",
+  "gift_count_last_12m"
+)
+
+# Evaluation function
+evaluate_top500 <- function(actual, scores, model_name) {
+
+  ranked <- tibble(actual = actual, score = scores) %>%
+    arrange(desc(score))
+
+  top <- head(ranked, 500)
+
+  precision <- mean(top$actual)
+  recall <- sum(top$actual) / sum(ranked$actual)
+  base_rate <- mean(ranked$actual)
+
+  tibble(
+    Model = model_name,
+    Precision_500 = round(precision, 4),
+    Recall_500 = round(recall, 4),
+    Lift_500 = round(precision / base_rate, 2)
+  )
+}
+
+# Historical giving baseline
+rfm_result <- evaluate_top500(
+  validation_data$high_value_next_12m,
+  validation_data$giving_last_12m,
+  "Historical Giving Baseline"
+)
+
+# Logistic Regression
+logistic_prob <- predict(
+  logistic_model,
+  newdata = validation_data,
+  type = "response"
+)
+
+logistic_result <- evaluate_top500(
+  validation_data$high_value_next_12m,
+  logistic_prob,
+  "Logistic Regression"
+)
+
+# Random Forest
+rf_train <- train_data %>%
+  select(all_of(model_features), high_value_next_12m) %>%
+  mutate(
+    high_value_next_12m = factor(high_value_next_12m)
+  )
+
+rf_model <- ranger(
+  high_value_next_12m ~ .,
+  data = rf_train,
+  probability = TRUE,
+  num.trees = 300,
+  min.node.size = 20,
+  seed = 123
+)
+
+rf_prob <- predict(
+  rf_model,
+  data = validation_data %>%
+    select(all_of(model_features))
+)$predictions[, "1"]
+
+rf_result <- evaluate_top500(
+  validation_data$high_value_next_12m,
+  rf_prob,
+  "Random Forest"
+)
+
+# XGBoost
+train_matrix <- as.matrix(
+  train_data[, model_features]
+)
+
+validation_matrix <- as.matrix(
+  validation_data[, model_features]
+)
+
+dtrain <- xgb.DMatrix(
+  data = train_matrix,
+  label = train_data$high_value_next_12m
+)
+
+xgb_model <- xgb.train(
+  params = list(
+    objective = "binary:logistic",
+    eval_metric = "aucpr",
+    max_depth = 3,
+    eta = 0.05,
+    subsample = 0.8,
+    colsample_bytree = 0.8,
+    nthread = 2
+  ),
+  data = dtrain,
+  nrounds = 150,
+  verbose = 0
+)
+
+xgb_prob <- predict(
+  xgb_model,
+  validation_matrix
+)
+
+xgb_result <- evaluate_top500(
+  validation_data$high_value_next_12m,
+  xgb_prob,
+  "XGBoost"
+)
+
+# Compare all four models
+model_comparison <- bind_rows(
+  rfm_result,
+  logistic_result,
+  rf_result,
+  xgb_result
+) %>%
+  arrange(desc(Precision_500))
+
+print(model_comparison)
+```
+
+# Part 4: Final Model Evaluation and Donor Prioritization
+## 25. Evaluate XGBoost on the Final Test Dataset
+XGBoost is evaluated on the independent test dataset to assess its performance on a later giving period. Results are compared with the historical giving baseline using ranking and classification metrics to determine whether the model improves donor identification.
+```{r}
+
+# Final XGBoost test evaluation
+
+# Prepare untouched test data
+test_matrix <- as.matrix(
+  test_data[, model_features]
+)
+
+# Predict using the trained XGBoost model
+test_xgb_prob <- predict(
+  xgb_model,
+  test_matrix
+)
+
+# Evaluate XGBoost on final test
+xgb_test_result <- evaluate_top500(
+  test_data$high_value_next_12m,
+  test_xgb_prob,
+  "XGBoost - Test"
+)
+
+# Evaluate historical giving baseline on test
+baseline_test_result <- evaluate_top500(
+  test_data$high_value_next_12m,
+  test_data$giving_last_12m,
+  "Historical Giving - Test"
+)
+
+# Calculate ROC-AUC
+test_roc_auc <- as.numeric(
+  pROC::auc(
+    test_data$high_value_next_12m,
+    test_xgb_prob,
+    direction = "<"
+  )
+)
+
+# Calculate PR-AUC
+test_pr_auc <- PRROC::pr.curve(
+  scores.class0 = test_xgb_prob[
+    test_data$high_value_next_12m == 1
+  ],
+  scores.class1 = test_xgb_prob[
+    test_data$high_value_next_12m == 0
+  ],
+  curve = FALSE
+)$auc.integral
+
+# Compare final test results
+final_test_results <- bind_rows(
+  xgb_test_result,
+  baseline_test_result
+)
+
+print(final_test_results)
+
+cat(
+  "\nXGBoost Test ROC-AUC:",
+  round(test_roc_auc, 4),
+  "\n"
+)
+
+cat(
+  "XGBoost Test PR-AUC:",
+  round(test_pr_auc, 4),
+  "\n"
+)
+
+# Create ranked test donor list
+ranked_test_donors <- test_data %>%
+  mutate(
+    predicted_probability = test_xgb_prob
+  ) %>%
+  arrange(desc(predicted_probability))
+
+# Summarize top 500 prospects
+ranked_test_donors %>%
+  slice_head(n = 500) %>%
+  summarise(
+    Selected_Donors = n(),
+    Actual_Future_250_Plus = sum(high_value_next_12m),
+    Average_Predicted_Probability =
+      mean(predicted_probability)
+  ) %>%
+  print()
+```
+## 26. Generate Prospective Donor Rankings
+We apply the trained XGBoost model to eligible donors using historical information available through June 2026. Donors are ranked by predicted upgrade probability, creating a prioritized list for potential fundraising outreach.
+```{r}
+
+# Generate June 2026 donor prospect rankings
+
+# Use full UNITE payment history through June 2026
+current_cutoff <- as.Date("2026-06-30")
+
+current_payments <- unite_payments %>%
+  mutate(credit_date = as.Date(credit_date)) %>%
+  filter(
+    pledge_gift_status == "Paid",
+    payment_amount > 0,
+    !is.na(donor_id),
+    !is.na(credit_date),
+    credit_date <= current_cutoff
+  )
+
+# Select existing individual donors
+current_donors <- current_payments %>%
+  distinct(donor_id) %>%
+  inner_join(
+    constituents %>%
+      select(constituent_id, constituent_type) %>%
+      distinct(constituent_id, .keep_all = TRUE),
+    by = c("donor_id" = "constituent_id")
+  ) %>%
+  filter(
+    !is.na(constituent_type),
+    constituent_type != "Organization"
+  ) %>%
+  select(donor_id)
+
+# Recreate historical model features
+current_features <- current_payments %>%
+  filter(donor_id %in% current_donors$donor_id) %>%
+  group_by(donor_id) %>%
+  summarise(
+    recency_days = as.integer(
+      current_cutoff - max(credit_date)
+    ),
+    gift_frequency = n(),
+    total_historical_giving = sum(payment_amount),
+    average_gift = mean(payment_amount),
+    largest_gift = max(payment_amount),
+    donor_tenure_days = as.integer(
+      current_cutoff - min(credit_date)
+    ),
+    giving_last_12m = sum(
+      payment_amount[
+        credit_date > current_cutoff %m-% years(1)
+      ]
+    ),
+    gift_count_last_12m = sum(
+      credit_date > current_cutoff %m-% years(1)
+    ),
+    .groups = "drop"
+  ) %>%
+  filter(giving_last_12m < 250)
+
+# Predict future donor-upgrade scores
+current_matrix <- as.matrix(
+  current_features[, model_features]
+)
+
+current_features$predicted_probability <- predict(
+  xgb_model,
+  current_matrix
+)
+
+# Rank donor prospects
+current_ranked_donors <- current_features %>%
+  arrange(desc(predicted_probability)) %>%
+  mutate(Priority_Rank = row_number()) %>%
+  select(
+    Priority_Rank,
+    donor_id,
+    predicted_probability,
+    everything()
+  )
+
+# Preview top 10 without showing personal identifiers
+current_ranked_donors %>%
+  slice_head(n = 10) %>%
+  select(
+    Priority_Rank,
+    predicted_probability,
+    recency_days,
+    giving_last_12m,
+    largest_gift
+  ) %>%
+  print()
+
+# Export internal ranking
+write_csv(
+  current_ranked_donors,
+  "PBS_Utah_Donor_Prospect_Ranking.csv"
+)
+
+cat(
+  "Total ranked donor prospects:",
+  nrow(current_ranked_donors),
+  "\n"
+)
+```
+
+
+
+## 27. Interpret XGBoost Feature Importance
+We examine XGBoost feature importance to identify which historical donation characteristics contribute most to model predictions. This helps explain the model's predictive patterns while recognizing that feature importance does not establish causation.
+```{r}
+# Extract feature importance
+feature_importance <- xgb.importance(
+  model = xgb_model
+)
+
+# Display feature importance
+print(feature_importance)
+
+# Plot feature importance
+xgb.plot.importance(
+  importance_matrix = feature_importance,
+  top_n = 8
+)
+
+
+
+```
+
+# Part 5: Modeling Findings and Recommendations
+
+## Modeling Results and Key Findings
+
+The objective of this modeling analysis was to help PBS Utah identify existing donors with the potential to increase their annual contributions. Given PBS Utah's approximately $2 million annual funding gap, improving donor prioritization could help the Development team allocate its fundraising resources more effectively.
+
+We developed a predictive modeling approach to identify donors whose previous annual contributions were below $250 but who may contribute at least $250 during the following 12 months. Using historical donation records, we engineered eight predictors related to donation recency, frequency, contribution amounts, and donor tenure.
+
+Four approaches were evaluated: a historical-giving baseline, Logistic Regression, Random Forest, and XGBoost. Models were trained using historical donor information and compared on a separate validation period. XGBoost achieved the strongest validation performance, with a Precision@500 of 17.6%, compared with 16.8% for Random Forest, 12.6% for Logistic Regression, and 4.4% for the historical-giving baseline.
+
+Based on these findings, XGBoost was selected for final evaluation using the independent test dataset representing July 2024 through June 2025.
+
+On the final test dataset, XGBoost achieved a Precision@500 of **12.8%, Recall@500 of 8.48%, Lift@500 of 8.82, ROC-AUC of 0.7248, and PR-AUC of 0.0535**. Among the 500 highest-ranked donors, 64 contributed at least $250 during the following year. In comparison, ranking donors based solely on their previous annual giving identified only 23 qualifying donors. Therefore, XGBoost identified 41 additional qualifying donors, approximately 2.8 times the number identified by the historical-giving baseline.
+
+Feature-importance analysis showed that the most influential predictors were donation recency (26.32%), largest historical gift (24.32%), total historical giving (13.68%), and giving in the previous 12 months (10.42%). These findings suggest that recent donation activity and historical contribution amounts provide valuable information for identifying potential donor upgrades. However, feature importance represents predictive contribution rather than causal relationships.
+
+After completing model evaluation, we applied XGBoost to the available donor records as of June 30, 2026. This generated a ranked list of **68,797 prospective donors** whose annual giving was below $250. The ranking provides PBS Utah with a structured starting point for identifying donors who may warrant additional fundraising attention.
+
+## Business Recommendations
+
+Based on the modeling results, we recommend that PBS Utah adopt XGBoost as a donor-prospect prioritization tool through an initial pilot program. Rather than relying exclusively on previous contribution amounts, the Development team can use model rankings alongside donor relationships, engagement history, and fundraising judgment to identify promising prospects.
+
+We recommend initially reviewing the top 500 ranked donors and developing appropriate outreach strategies for those with the strongest potential. A controlled pilot should compare model-guided outreach against PBS Utah's existing fundraising strategy to determine whether the approach improves donation outcomes. Key performance measures should include donor upgrade rates, total contributions, incremental revenue, outreach costs, and return on investment.
+
+Several limitations should be considered. First, the model predicts future annual giving of at least $250, which is not equivalent to predicting major gifts. Second, although XGBoost substantially outperformed the historical-giving baseline, its Precision@500 declined from 17.6% during validation to 12.8% during testing, indicating that performance may change over time. Third, the model's predicted probabilities were higher than the actual observed qualification rate among its top-ranked donors, suggesting that probability calibration requires further improvement. Finally, the model identifies donors associated with higher future giving potential but does not establish whether additional outreach will cause increased donations.
+
+Before operational deployment, PBS Utah should refresh the donor data, confirm donor eligibility and outreach requirements, and validate the model against more recent giving behavior.
+
+## Conclusion
+
+The predictive modeling analysis demonstrates that machine learning can improve PBS Utah's ability to identify potential donor upgrades. XGBoost produced the strongest validation performance and identified substantially more qualifying donors than the historical-giving baseline during final testing.
+
+By combining predictive donor rankings with the Development team's fundraising expertise, PBS Utah can make more informed decisions about where to focus its limited outreach resources. Although the model does not directly resolve the organization's funding gap or predict major gifts, it provides an evidence-based foundation for more targeted donor engagement and future fundraising experimentation.
+
+
+# AI use and verification
+I used ChatGPT to help with R code, troubleshooting, and editing the explanations for this project. I reviewed the code, ran the code locally, and checked the reported results against its outputs.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
